@@ -1,55 +1,59 @@
 /**
- * sse-failover-harness.mjs — đo điểm cam kết (commit point) của chuỗi failover SSE.
+ * sse-failover-harness.mjs — measure the commit point of an SSE failover chain.
  *
- * Câu hỏi: upstream OpenAI-compatible trả HTTP 200 + content-type: text/event-stream
- * ngay khi nhận việc, gửi keepalive comment trong lúc xếp hàng, rồi mới báo lỗi
- * in-band:
+ * The question: an OpenAI-compatible upstream answers HTTP 200 with
+ * content-type: text/event-stream as soon as it accepts the request, sends
+ * keepalive comments while the job sits in a queue, and only then reports the
+ * failure inside the stream:
  *
  *     data: {"error":{"message":"Network is busy. Run a node or wait.","code":502}}
  *     data: [DONE]
  *
- * Kiểm tra res.ok trước khi pipe body đi sẽ thấy 200 lành lặn rồi trao lỗi cho
- * client 50 giây sau đó. Ba chiến lược được đo trên CÙNG một upstream giả:
+ * Checking res.ok before piping the body through sees a clean 200 and hands the
+ * error to the client fifty seconds later. Three commit strategies are measured
+ * against the SAME fake upstream:
  *
- *   1. status-only     : chỉ nhìn res.ok, rồi pipe body đi  -> lỗi gốc
- *   2. peek-first-data : cam kết ở event data: đầu tiên     -> sai trên role-only
- *   3. commit-content  : cam kết ở delta.content/tool_calls -> đúng
+ *   1. status-only     : commit on res.ok alone, then pipe the body through
+ *   2. peek-first-data : commit on the first data: event
+ *   3. commit-content  : commit on delta.content or tool_calls
  *
- * Upstream giả ghi stream theo từng khối 7 byte, nên ranh giới read() của client
- * rơi vào giữa event: một vòng peek coi "JSON.parse lỗi" là "không phải lỗi" sẽ
- * cam kết vào model đáng lẽ phải loại. Mọi số in ra đều đo được.
+ * The fake upstream writes the stream in 7-byte chunks, so the client's read()
+ * boundary lands inside an event. A peek loop that treats "JSON.parse failed"
+ * as "this is not an error" commits to a model it should have discarded. Every
+ * number printed here is measured, not asserted.
  *
- * Mỗi dòng báo: model bị đốt (thu), client cuối cùng nhận gì, và tổng ms.
- * Kỳ vọng được khẳng định rõ ràng; lệch bất kỳ dòng nào thì thoát 1.
+ * Each row reports: how many models were burned, what the client finally got,
+ * and the total elapsed ms. Expectations are stated explicitly; any row that
+ * disagrees makes the run exit 1.
  *
- * Chạy:  node sse-failover-harness.mjs
- * Thoát: 0 nếu mọi dòng khớp kỳ vọng, 1 nếu có lệch.
- * Không phụ thuộc ngoài, không gọi model thật, chỉ bind 127.0.0.1.
+ * Run:    node sse-failover-harness.mjs
+ * Exit:   0 when every row matches its expectation, 1 on any disagreement.
+ * No external dependencies, no real model call, binds 127.0.0.1 only.
  */
 
 import { createServer } from "node:http";
 import { once } from "node:events";
 
 /* ------------------------------------------------------------------ *
- * 1. Upstream giả                                                      *
+ * 1. The fake upstream                                                 *
  * ------------------------------------------------------------------ */
 
-const HINH = {
-  // lỗi in-band ngay sau hai keepalive
+const SHAPES = {
+  // in-band error after two keepalives
   "error-first": [
     ": status queued",
     ": status still queued",
     'data: {"error":{"message":"Network is busy. Run a node or wait.","code":502}}',
     "data: [DONE]",
   ],
-  // delta chỉ có role, rồi mới lỗi — bẫy kinh điển của cổng "peek first data"
+  // role-only delta, then the error — the classic "peek first data" trap
   "role-then-error": [
     ": status queued",
     'data: {"choices":[{"delta":{"role":"assistant"}}]}',
     'data: {"error":{"message":"Network is busy. Run a node or wait.","code":502}}',
     "data: [DONE]",
   ],
-  // khoẻ: role rồi nội dung rồi hết
+  // healthy: role, then content, then finished
   healthy: [
     ": status queued",
     'data: {"choices":[{"delta":{"role":"assistant"}}]}',
@@ -57,40 +61,40 @@ const HINH = {
     'data: {"choices":[{"delta":{"content":" world"}}]}',
     "data: [DONE]",
   ],
-  // 400-class: lỗi nội dung, model kế tiếp cũng từ chối yêu cầu y hệt
+  // 400-class: the next model rejects the same request too
   "error-400": [
     'data: {"error":{"message":"context length exceeded","code":400}}',
     "data: [DONE]",
   ],
-  // 429: lỗi năng lực, đáng thử lại
+  // 429: a capacity error, worth retrying
   "error-429": [
     ": status throttled",
     'data: {"error":{"message":"rate limited","code":429}}',
     "data: [DONE]",
   ],
-  // cắt giữa chừng rồi đóng kết nối: frame cuối không bao giờ có ký tự kết thúc
+  // cut mid-frame, then closed: the last frame never gets its terminator
   truncated: [
     'data: {"choices":[{"delta":{"role":"assistant"}}]}',
     'data: {"choices":[{"delta":{"content":"Half a sen',
   ],
-  // im lặng sau keepalive: socket sống, việc thì chưa chắc chạy
+  // silent after keepalive: socket alive, the job may never have run
   silent: [": status queued", ": status still queued"],
 };
 
-const KHUNG = Object.fromEntries(
-  Object.entries(HINH).map(([ten, cacDong]) => [
-    ten,
-    cacDong.map((d) => `${d}\n\n`).join(""),
+const FRAMES = Object.fromEntries(
+  Object.entries(SHAPES).map(([name, lines]) => [
+    name,
+    lines.map((l) => `${l}\n\n`).join(""),
   ]),
 );
 
 const TTFT_MS = 1500;
 
-/** Chạy upstream giả trên một cổng tình cờ. */
-async function may_upstream() {
+/** Start the fake upstream on a random port. */
+async function startFakeUpstream() {
   const srv = createServer((req, res) => {
-    const ten = decodeURIComponent(req.url.slice(1).split("?")[0]);
-    const body = KHUNG[ten];
+    const name = decodeURIComponent(req.url.slice(1).split("?")[0]);
+    const body = FRAMES[name];
     if (body === undefined) {
       res.writeHead(404).end("unknown shape");
       return;
@@ -102,19 +106,19 @@ async function may_upstream() {
     });
     const buf = Buffer.from(body, "utf8");
     let i = 0;
-    let tre = 4; // nhịp 4 ms cho chunk đầu, rồi ghi liền
-    const buoc = () => {
+    let delay = 4; // 4 ms before the first chunk, then write straight through
+    const step = () => {
       if (i >= buf.length) {
         if (!res.writableEnded) res.end();
         return;
       }
-      res.write(buf.subarray(i, i + 7)); // 7 byte: buộc read() cắt giữa event
+      res.write(buf.subarray(i, i + 7)); // 7 bytes: read() splits inside an event
       i += 7;
-      if (ten === "silent") return; // hai keepalive rồi im, chờ client tự abort
-      setTimeout(buoc, tre);
-      tre = 0;
+      if (name === "silent") return; // two keepalives, then nothing; client aborts
+      setTimeout(step, delay);
+      delay = 0;
     };
-    buoc();
+    step();
   });
   srv.listen(0, "127.0.0.1");
   await once(srv, "listening");
@@ -129,85 +133,86 @@ async function may_upstream() {
 }
 
 /* ------------------------------------------------------------------ *
- * 2. Phân loại event nguyên vẹn                                        *
+ * 2. Classifying complete events                                      *
  * ------------------------------------------------------------------ */
 
-const CO_NOIDUNG = (json) =>
+const HAS_CONTENT = (json) =>
   json.choices?.some(
     (c) => (c.delta?.content ?? "") !== "" || (c.delta?.tool_calls ?? []).length > 0,
   ) ?? false;
 
-const khong_thu_lai = (code) => [400, 401, 403, 404, 422].includes(code);
+const NO_RETRY = (code) => [400, 401, 403, 404, 422].includes(code);
 
-/** Client cuối cùng nhận được gì từ một thân stream (dùng cho status-only). */
-function nhan_gi(van) {
-  if (/data:\s*\[DONE\]/.test(van) && !/"error"/.test(van)) return "content";
-  if (/"error"/.test(van)) return "error";
-  if (!/"error"/.test(van) && van.length > 0) return "partial";
+/** What the client finally gets from a whole stream body (status-only path). */
+function whatClientGets(text) {
+  if (/data:\s*\[DONE\]/.test(text) && !/"error"/.test(text)) return "content";
+  if (/"error"/.test(text)) return "error";
+  if (!/"error"/.test(text) && text.length > 0) return "partial";
   return "empty";
 }
 
 /* ------------------------------------------------------------------ *
- * 3. Một lần thử                                                       *
+ * 3. A single attempt                                                 *
  * ------------------------------------------------------------------ */
 
-async function mot_thu(port, hinh, chon_luoc) {
-  const bat = performance.now();
-  const ms = () => Math.round(performance.now() - bat);
+async function oneAttempt(port, shape, strategy) {
+  const started = performance.now();
+  const ms = () => Math.round(performance.now() - started);
   const ac = new AbortController();
-  // hạn cứng đóng vai hạn trên của REQUEST (gateway thật có request timeout);
-  // chiến lược status-only không tự phát hiện gì nên chỉ có nó kết thúc được nó
-  const han = setTimeout(() => ac.abort(new Error("request-timeout")), TTFT_MS + 2000);
+  // hard deadline standing in for a real request timeout; status-only detects
+  // nothing on its own, so it is the only strategy that reaches it
+  const deadline = setTimeout(() => ac.abort(new Error("request-timeout")),
+    TTFT_MS + 2000);
 
-  const ra = (o) => ({ stopMs: ms(), ...o });
+  const out = (o) => ({ stopMs: ms(), ...o });
 
   let res;
   try {
-    res = await fetch(`http://127.0.0.1:${port}/${hinh}`, {
+    res = await fetch(`http://127.0.0.1:${port}/${shape}`, {
       headers: { accept: "text/event-stream" },
       signal: ac.signal,
     });
   } catch {
-    clearTimeout(han);
-    return ra({ committed: false, delivered: "error", bytesToClient: 0,
+    clearTimeout(deadline);
+    return out({ committed: false, delivered: "error", bytesToClient: 0,
       firstError: { code: "fetch" } });
   }
 
-  // chiến lược 1: chỉ nhìn res.ok, rồi pipe body đi
-  if (chon_luoc === "status-only") {
+  // strategy 1: look at res.ok only, then pipe the body through
+  if (strategy === "status-only") {
     const ok = res.status >= 200 && res.status < 300;
-    if (hinh === "silent") {
-      // không đọc gì trong stream: treo tới hạn request timeout
+    if (shape === "silent") {
+      // nothing is read from the stream: it hangs until the request timeout
       try {
         await res.text();
       } catch { /* abort */ }
-      clearTimeout(han);
-      return ra({ committed: ok, delivered: "timeout", bytesToClient: 0,
-        firstError: { code: "request-timeout" } });
+      clearTimeout(deadline);
+      return out({ committed: ok, delivered: "timeout", bytesToClient: 0,
+        firstError: { code: "timeout" } });
     }
-    const van = await res.text().catch(() => "");
-    clearTimeout(han);
-    return ra({ committed: ok, delivered: nhan_gi(van),
-      bytesToClient: van.length,
-      firstError: (van.match(/"code":(\d+)/) ?? [])[1]
-        ? { code: Number(van.match(/"code":(\d+)/)[1]) } : null });
+    const text = await res.text().catch(() => "");
+    clearTimeout(deadline);
+    const codeHit = (text.match(/"code":(\d+)/) ?? [])[1];
+    return out({ committed: ok, delivered: whatClientGets(text),
+      bytesToClient: text.length,
+      firstError: codeHit ? { code: Number(codeHit) } : null });
   }
 
-  // chiến lược 2 & 3: đọc stream, phân loại trên event nguyên vẹn
-  const tt = await doc_stream(res, chon_luoc, () => {
-    clearTimeout(han);
+  // strategies 2 and 3: read the stream, classify complete events
+  const r = await readStream(res, strategy, () => {
+    clearTimeout(deadline);
     ac.abort(new Error("in-stream-error"));
   });
-  return ra(tt);
+  return out(r);
 }
 
 /**
- * Đọc thân stream tới cùng, phân loại trên EVENT nguyên vẹn (không trên read()).
- * `cat_abort` gọi khi gặp lỗi in-band để dừng đọc ngay.
+ * Read the body to the end, classifying whole EVENTS rather than reads.
+ * `cancelRead` is called on an in-band error so the read stops immediately.
  */
-async function doc_stream(res, chon_luoc, cat_abort) {
+async function readStream(res, strategy, cancelRead) {
   const reader = res.body.getReader();
-  const giai = new TextDecoder();
+  const decode = new TextDecoder();
   let buf = "";
   let bytesToClient = 0;
   let committed = false;
@@ -217,46 +222,46 @@ async function doc_stream(res, chon_luoc, cat_abort) {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      buf += giai.decode(value, { stream: true });
-      let moc;
-      while ((moc = /\r?\n\r?\n/.exec(buf))) {
-        const khung = buf.slice(0, moc.index);
-        buf = buf.slice(moc.index + moc[0].length);
-        const duLieu = khung
+      buf += decode.decode(value, { stream: true });
+      let match;
+      while ((match = /\r?\n\r?\n/.exec(buf))) {
+        const frame = buf.slice(0, match.index);
+        buf = buf.slice(match.index + match[0].length);
+        const data = frame
           .split(/\r?\n/)
           .filter((l) => l.startsWith("data:"))
           .map((l) => l.slice(5).replace(/^ /, ""))
           .join("\n");
-        if (!duLieu) {
-          bytesToClient += khung.length; // comment keepalive đi qua ngay
+        if (!data) {
+          bytesToClient += frame.length; // keepalive comment passes straight on
           continue;
         }
-        if (duLieu === "[DONE]") continue;
+        if (data === "[DONE]") continue;
 
-        let evt;
+        let event;
         try {
-          evt = JSON.parse(duLieu);
+          event = JSON.parse(data);
         } catch {
-          // chỉ xảy ra nếu quyết định trên read() thay vì event: không đánh giá
+          // only reachable by deciding on read() instead of the event: not scored
           continue;
         }
 
-        if (evt.error) {
-          firstError = { code: evt.error.code ?? null };
-          cat_abort();
+        if (event.error) {
+          firstError = { code: event.error.code ?? null };
+          cancelRead();
           return { committed, delivered: "error", bytesToClient, firstError };
         }
 
-        const laNoiDung = CO_NOIDUNG(evt);
-        if (chon_luoc === "peek-first-data") {
-          // cam kết ở event data: ĐẦU TIÊN, kể cả khi nó chỉ có role
+        const isContent = HAS_CONTENT(event);
+        if (strategy === "peek-first-data") {
+          // commit on the FIRST data: event, even when it carries only a role
           if (!committed) committed = true;
-          bytesToClient += duLieu.length;
-        } else if (chon_luoc === "commit-content" && laNoiDung) {
+          bytesToClient += data.length;
+        } else if (strategy === "commit-content" && isContent) {
           if (!committed) committed = true;
-          bytesToClient += duLieu.length;
+          bytesToClient += data.length;
         }
-        // role-only / usage: không có quyết định, tiếp tục đọc
+        // role-only and usage frames decide nothing: keep reading
       }
     }
   } catch {
@@ -264,12 +269,12 @@ async function doc_stream(res, chon_luoc, cat_abort) {
       return { committed, delivered: "error", bytesToClient, firstError };
     }
     if (buf.length > 0) {
-      // frame cuối bị cắt, không ký tự kết thúc event -> không có quyết định
+      // last frame cut off, no event terminator: no decision reached
       return { committed: false, delivered: "truncated", bytesToClient,
-        firstError: { code: "stream-ended-early" } };
+        firstError: { code: "stream-ended" } };
     }
     return { committed: false, delivered: "timeout", bytesToClient,
-      firstError: { code: "request-timeout" } };
+      firstError: { code: "timeout" } };
   }
 
   if (committed) return { committed: true, delivered: "content",
@@ -278,107 +283,108 @@ async function doc_stream(res, chon_luoc, cat_abort) {
     firstError: null };
 }
 
-/** Chạy cả chuỗi failover: model 1 là hình dạng cần đo, model 2 luôn khoẻ. */
-async function chuoi_failover(port, hinh, chon_luoc) {
-  const bat = performance.now();
-  const cac = [];
-  for (let thu = 1; thu <= 2; thu += 1) {
-    const h = thu === 1 ? hinh : "healthy";
-    const r = await mot_thu(port, h, chon_luoc);
-    cac.push({ thu, hinh: h, ...r });
-    if (r.firstError && !r.committed && khong_thu_lai(r.firstError.code)) break;
+/** Run the whole failover chain: model 1 is the shape, model 2 is healthy. */
+async function failoverChain(port, shape, strategy) {
+  const started = performance.now();
+  const attempts = [];
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const s = attempt === 1 ? shape : "healthy";
+    const r = await oneAttempt(port, s, strategy);
+    attempts.push({ attempt, shape: s, ...r });
+    if (r.firstError && !r.committed && NO_RETRY(r.firstError.code)) break;
     if (r.committed) break;
   }
-  const cuoi = cac[cac.length - 1];
+  const last = attempts[attempts.length - 1];
   return {
-    attempts: cac.length,
-    delivered: cuoi.delivered,
-    firstError: cuoi.firstError,
-    bytesToClient: cuoi.bytesToClient,
-    tongMs: Math.round(performance.now() - bat),
-    chiTiet: cac,
+    attempts: attempts.length,
+    delivered: last.delivered,
+    firstError: last.firstError,
+    bytesToClient: last.bytesToClient,
+    totalMs: Math.round(performance.now() - started),
+    detail: attempts,
   };
 }
 
 /* ------------------------------------------------------------------ *
- * 4. Kỳ vọng và in bảng                                               *
+ * 4. Expectations and the printed table                               *
  * ------------------------------------------------------------------ */
 
-// thu = số model bị đốt; nhan = client cuối cùng nhận gì
-const KY_VONG = {
+// models = number of models burned; gets = what the client finally receives
+const EXPECTED = {
   "status-only": {
-    "error-first":     { thu: 1, nhan: "error" },    // lỗi gốc: lọt qua cổng
-    "role-then-error": { thu: 1, nhan: "error" },
-    healthy:           { thu: 1, nhan: "content" },
-    "error-400":       { thu: 1, nhan: "error" },
-    "error-429":       { thu: 1, nhan: "error" },
-    truncated:         { thu: 1, nhan: "partial" },
-    silent:            { thu: 1, nhan: "timeout" },  // treo tới hạn request
+    "error-first":     { models: 1, gets: "error" },    // the original bug
+    "role-then-error": { models: 1, gets: "error" },
+    healthy:           { models: 1, gets: "content" },
+    "error-400":       { models: 1, gets: "error" },
+    "error-429":       { models: 1, gets: "error" },
+    truncated:         { models: 1, gets: "partial" },
+    silent:            { models: 1, gets: "timeout" },  // hangs to the deadline
   },
   "peek-first-data": {
-    "error-first":     { thu: 2, nhan: "content" },  // data: đầu ĐÚNG là lỗi
-    "role-then-error": { thu: 1, nhan: "error" },    // BẪY: cam kết trên role-only
-    healthy:           { thu: 1, nhan: "content" },
-    "error-400":       { thu: 1, nhan: "error" },
-    "error-429":       { thu: 2, nhan: "content" },
-    // đã cam kết ở frame role-only trước khi stream đứt -> không retry
-    truncated:         { thu: 1, nhan: "content" },
-    silent:            { thu: 2, nhan: "content" },
+    "error-first":     { models: 2, gets: "content" },  // first data: IS the error
+    "role-then-error": { models: 1, gets: "error" },    // TRAP: commits on role
+    healthy:           { models: 1, gets: "content" },
+    "error-400":       { models: 1, gets: "error" },
+    "error-429":       { models: 2, gets: "content" },
+    // already committed on the role-only frame before the stream was cut
+    truncated:         { models: 1, gets: "content" },
+    silent:            { models: 2, gets: "content" },
   },
   "commit-content": {
-    "error-first":     { thu: 2, nhan: "content" },
-    "role-then-error": { thu: 2, nhan: "content" },  // role-only không đủ
-    healthy:           { thu: 1, nhan: "content" },
-    "error-400":       { thu: 1, nhan: "error" },     // không thử lại
-    "error-429":       { thu: 2, nhan: "content" },
-    truncated:         { thu: 2, nhan: "content" },
-    silent:            { thu: 2, nhan: "content" },
+    "error-first":     { models: 2, gets: "content" },
+    "role-then-error": { models: 2, gets: "content" },  // role-only is not enough
+    healthy:           { models: 1, gets: "content" },
+    "error-400":       { models: 1, gets: "error" },     // no retry
+    "error-429":       { models: 2, gets: "content" },
+    truncated:         { models: 2, gets: "content" },
+    silent:            { models: 2, gets: "content" },
   },
 };
 
-const COT = ["hinh", "chien luoc", "model dot", "client nhan", "byte", "loi", "ms", "ky vong", "khop?"];
-const RONG = [18, 14, 10, 12, 6, 8, 6, 22, 5];
+const COLS = ["shape", "strategy", "models used", "client gets", "bytes",
+  "error", "ms", "expected", "ok?"];
+const WIDTH = [18, 16, 11, 11, 6, 8, 5, 22, 4];
 
-const dong = (...cells) =>
+const row = (...cells) =>
   cells.map((c, i) => {
     const s = String(c);
-    return s.length >= RONG[i] ? s.slice(0, RONG[i]) : s.padEnd(RONG[i]);
+    return s.length >= WIDTH[i] ? s.slice(0, WIDTH[i]) : s.padEnd(WIDTH[i]);
   }).join(" ");
 
-async function chinh() {
-  const may = await may_upstream();
-  const dongTieu = [];
-  let lech = 0;
-  let dem = 0;
+async function main() {
+  const fake = await startFakeUpstream();
+  const lines = [];
+  let diff = 0;
+  let total = 0;
   try {
-    dongTieu.push(dong(...COT));
-    dongTieu.push(dong(...COT.map((_, i) => "-".repeat(RONG[i]))));
-    for (const chon_luoc of Object.keys(KY_VONG)) {
-      for (const hinh of Object.keys(KY_VONG[chon_luoc])) {
-        const kv = KY_VONG[chon_luoc][hinh];
-        const kq = await chuoi_failover(may.port, hinh, chon_luoc);
-        const coKhop = kq.attempts === kv.thu && kq.delivered === kv.nhan;
-        dem += 1;
-        if (!coKhop) lech += 1;
-        dongTieu.push(dong(
-          hinh, chon_luoc, kq.attempts, kq.delivered, kq.bytesToClient,
-          kq.firstError?.code ?? "-", kq.tongMs,
-          `thu=${kv.thu} nhan=${kv.nhan}`, coKhop ? "OK" : "LECH"));
+    lines.push(row(...COLS));
+    lines.push(row(...COLS.map((_, i) => "-".repeat(WIDTH[i]))));
+    for (const strategy of Object.keys(EXPECTED)) {
+      for (const shape of Object.keys(EXPECTED[strategy])) {
+        const exp = EXPECTED[strategy][shape];
+        const r = await failoverChain(fake.port, shape, strategy);
+        const ok = r.attempts === exp.models && r.delivered === exp.gets;
+        total += 1;
+        if (!ok) diff += 1;
+        lines.push(row(
+          shape, strategy, r.attempts, r.delivered, r.bytesToClient,
+          r.firstError?.code ?? "-", r.totalMs,
+          `models=${exp.models} gets=${exp.gets}`, ok ? "OK" : "DIFF"));
       }
     }
-    dongTieu.push("");
-    dongTieu.push(`ket qua: ${dem - lech}/${dem} dong khop ky vong`);
-    if (lech > 0) {
-      dongTieu.push("LECH: co ky vong sai hoac doan code chua dung");
-      dongTieu.unshift("");
+    lines.push("");
+    lines.push(`result: ${total - diff}/${total} rows match their expectation`);
+    if (diff > 0) {
+      lines.push("DIFF: an expectation is wrong, or the code is not doing what it says");
+      lines.unshift("");
     } else {
-      dongTieu.push("OK: moi hanh vi nhu ky vong");
+      lines.push("OK: every behaviour matches its expectation");
     }
-    process.stdout.write(dongTieu.join("\n") + "\n");
-    return lech === 0 ? 0 : 1;
+    process.stdout.write(lines.join("\n") + "\n");
+    return diff === 0 ? 0 : 1;
   } finally {
-    await may.close();
+    await fake.close();
   }
 }
 
-process.exit(await chinh());
+process.exit(await main());
