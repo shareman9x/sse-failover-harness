@@ -82,13 +82,41 @@ const SHAPES = {
 };
 
 const FRAMES = Object.fromEntries(
-  Object.entries(SHAPES).map(([name, lines]) => [
-    name,
-    lines.map((l) => `${l}\n\n`).join(""),
-  ]),
+  Object.entries(SHAPES).map(([name, lines]) => {
+    let body = lines.map((l) => `${l}\n\n`).join("");
+    // truncated: the connection dies before the last frame is terminated, so
+    // the client is left holding half a JSON payload and no event boundary.
+    // Every other shape ends on a complete frame.
+    if (name === "truncated") body = body.replace(/\n\n$/, "");
+    return [name, body];
+  }),
 );
 
 const TTFT_MS = 1500;
+
+/**
+ * Two shapes carry their description as part of the contract, and a verifier
+ * reading only the table cannot see it: "silent" must put two complete
+ * keepalive comments on the wire and never end the stream, and "truncated"
+ * must die mid-frame. Both were wrong once (the second keepalive was never
+ * written, and the last frame carried its terminator), so both are checked
+ * before a single row is measured.
+ */
+function checkShapes() {
+  const bad = [];
+  const silent = FRAMES.silent.split("\n\n").filter(Boolean);
+  if (silent.length !== 2 || silent.some((f) => !f.startsWith(": "))) {
+    bad.push('"silent" must hold two complete keepalive comments');
+  }
+  const cut = FRAMES.truncated.split("\n\n");
+  if (cut.length !== 2 || cut[1].length === 0 || FRAMES.truncated.endsWith("\n\n")) {
+    bad.push('"truncated" must end mid-frame, with no event terminator');
+  }
+  if (bad.length) {
+    process.stderr.write(`shape check failed:\n${bad.map((b) => `  - ${b}`).join("\n")}\n`);
+    process.exit(2);
+  }
+}
 
 /** Start the fake upstream on a random port. */
 async function startFakeUpstream() {
@@ -109,12 +137,13 @@ async function startFakeUpstream() {
     let delay = 4; // 4 ms before the first chunk, then write straight through
     const step = () => {
       if (i >= buf.length) {
-        if (!res.writableEnded) res.end();
+        // silent: both keepalives are on the wire and the stream is never
+        // ended, so the client can only be rescued by its own deadline
+        if (name !== "silent" && !res.writableEnded) res.end();
         return;
       }
       res.write(buf.subarray(i, i + 7)); // 7 bytes: read() splits inside an event
       i += 7;
-      if (name === "silent") return; // two keepalives, then nothing; client aborts
       setTimeout(step, delay);
       delay = 0;
     };
@@ -155,15 +184,28 @@ function whatClientGets(text) {
  * 3. A single attempt                                                 *
  * ------------------------------------------------------------------ */
 
+/**
+ * One attempt against the fake upstream, with the deadline owned here so it
+ * can never outlive the attempt: a timer that fires after the response is
+ * already finished aborts a request nobody is waiting for, and keeps the
+ * event loop alive for the rest of the run.
+ */
 async function oneAttempt(port, shape, strategy) {
-  const started = performance.now();
-  const ms = () => Math.round(performance.now() - started);
   const ac = new AbortController();
   // hard deadline standing in for a real request timeout; status-only detects
   // nothing on its own, so it is the only strategy that reaches it
   const deadline = setTimeout(() => ac.abort(new Error("request-timeout")),
     TTFT_MS + 2000);
+  try {
+    return await attemptOnce(port, shape, strategy, ac);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
 
+async function attemptOnce(port, shape, strategy, ac) {
+  const started = performance.now();
+  const ms = () => Math.round(performance.now() - started);
   const out = (o) => ({ stopMs: ms(), ...o });
 
   let res;
@@ -173,7 +215,6 @@ async function oneAttempt(port, shape, strategy) {
       signal: ac.signal,
     });
   } catch {
-    clearTimeout(deadline);
     return out({ committed: false, delivered: "error", bytesToClient: 0,
       firstError: { code: "fetch" } });
   }
@@ -186,12 +227,10 @@ async function oneAttempt(port, shape, strategy) {
       try {
         await res.text();
       } catch { /* abort */ }
-      clearTimeout(deadline);
       return out({ committed: ok, delivered: "timeout", bytesToClient: 0,
         firstError: { code: "timeout" } });
     }
     const text = await res.text().catch(() => "");
-    clearTimeout(deadline);
     const codeHit = (text.match(/"code":(\d+)/) ?? [])[1];
     return out({ committed: ok, delivered: whatClientGets(text),
       bytesToClient: text.length,
@@ -200,7 +239,6 @@ async function oneAttempt(port, shape, strategy) {
 
   // strategies 2 and 3: read the stream, classify complete events
   const r = await readStream(res, strategy, () => {
-    clearTimeout(deadline);
     ac.abort(new Error("in-stream-error"));
   });
   return out(r);
@@ -352,6 +390,7 @@ const row = (...cells) =>
   }).join(" ");
 
 async function main() {
+  checkShapes();
   const fake = await startFakeUpstream();
   const lines = [];
   let diff = 0;

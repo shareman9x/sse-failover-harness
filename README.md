@@ -12,7 +12,8 @@ node sse-failover-harness.mjs
 ```
 
 Exits 0 when every row matches its stated expectation (21 rows), 1 when any
-row disagrees. The harness checks itself; it does not ask you to trust it.
+row disagrees, and 2 when a shape stops matching its own description. The
+harness checks itself; it does not ask you to trust it.
 
 ## The three strategies, measured against one fake upstream
 
@@ -44,27 +45,27 @@ shape under test, model 2 is always healthy.
 
 ```
 shape              strategy         models used client gets bytes  error    ms
-error-first        status-only      1           error       133    502      221
-role-then-error    status-only      1           error       162    502      345
-healthy            status-only      1           content     186    -        360
-error-400          status-only      1           error       80     400      142
-error-429          status-only      1           error       89     429      188
-truncated          status-only      1           partial     103    -        186
-silent             status-only      1           timeout     0      timeout  3512
-error-first        peek-first-data  2           content     146    -        514
-role-then-error    peek-first-data  1           error       59     502      295
-healthy            peek-first-data  1           content     146    -        344
-error-400          peek-first-data  1           error       0      400      126
-error-429          peek-first-data  2           content     146    -        500
-truncated          peek-first-data  1           content     44     -        219
-silent             peek-first-data  2           content     146    -        3823
-error-first        commit-content   2           content     102    -        579
-role-then-error    commit-content   2           content     102    -        622
-healthy            commit-content   1           content     102    -        312
-error-400          commit-content   1           error       0      400      125
-error-429          commit-content   2           content     102    -        471
-truncated          commit-content   2           content     102    -        566
-silent             commit-content   2           content     102    -        3863
+error-first        status-only      1           error       133    502      195
+role-then-error    status-only      1           error       162    502      343
+healthy            status-only      1           content     186    -        386
+error-400          status-only      1           error       80     400      168
+error-429          status-only      1           error       89     429      187
+truncated          status-only      1           partial     101    -        189
+silent             status-only      1           timeout     0      timeout  3513
+error-first        peek-first-data  2           content     146    -        555
+role-then-error    peek-first-data  1           error       59     502      283
+healthy            peek-first-data  1           content     146    -        371
+error-400          peek-first-data  1           error       0      400      93
+error-429          peek-first-data  2           content     146    -        469
+truncated          peek-first-data  1           content     44     -        187
+silent             peek-first-data  2           content     146    -        3847
+error-first        commit-content   2           content     102    -        496
+role-then-error    commit-content   2           content     102    -        642
+healthy            commit-content   1           content     102    -        361
+error-400          commit-content   1           error       0      400      139
+error-429          commit-content   2           content     102    -        435
+truncated          commit-content   2           content     102    -        530
+silent             commit-content   2           content     102    -        3859
 
 result: 21/21 rows match their expectation
 ```
@@ -75,6 +76,24 @@ result: 21/21 rows match their expectation
 The `ms` and `bytes` columns move a few percent between runs. The two decision
 columns — `models used` and `client gets` — are fixed, and those are the two
 columns the harness checks.
+
+## What the harness holds itself to
+
+Two facts never show up in the table, so they are asserted before the first row
+is measured and a disagreement exits 2:
+
+- **`silent` writes both keepalive comments in full and never ends the
+  stream.** An earlier revision stopped the write loop after the first 7-byte
+  chunk, so the upstream only ever put `: statu` on the wire. The row still
+  passed, because a hang is a hang — but the stream under test was not the one
+  the table above describes.
+- **`truncated` closes mid-frame, with no event terminator.** An earlier
+  revision appended `\n\n` to the last line, so the client received a complete
+  event whose JSON payload was cut in half. The "no decision yet" branch was
+  then unreachable from any row, including this one.
+
+Each per-attempt deadline is cleared in a `finally`, so an attempt that ends
+cleanly leaves no timer behind to abort a response nobody is waiting for.
 
 ## What the measurement shows
 
